@@ -432,11 +432,12 @@ export class ExecutionService {
 	 * and whether the total is an estimate or not.
 	 */
 	async findRangeWithCount(query: ExecutionSummaries.RangeQuery) {
-		const results = await this.executionRepository.findManyByRangeQuery(query);
-
 		const { range: _, ...countQuery } = query;
 
-		const executionCount = await this.getExecutionsCountForQuery({ ...countQuery, kind: 'count' });
+		const [results, executionCount] = await Promise.all([
+			this.executionRepository.findManyByRangeQuery(query),
+			this.getExecutionsCountForQuery({ ...countQuery, kind: 'count' }),
+		]);
 
 		return { results, ...executionCount };
 	}
