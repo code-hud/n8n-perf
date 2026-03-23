@@ -1,6 +1,6 @@
 import type { CreateProjectDto, ProjectType, UpdateProjectDto } from '@n8n/api-types';
 import { LicenseState, ModuleRegistry } from '@n8n/backend-common';
-import { UNLIMITED_LICENSE_QUOTA } from '@n8n/constants';
+import { UNLIMITED_LICENSE_QUOTA, Time } from '@n8n/constants';
 import {
 	type User,
 	Project,
@@ -63,8 +63,17 @@ class ProjectNotFoundError extends NotFoundError {
 	}
 }
 
+interface CachedProjectRelations {
+	relations: ProjectRelation[];
+	expiresAt: number;
+}
+
+const PROJECT_RELATIONS_CACHE_TTL = 60 * Time.seconds.toMilliseconds;
+
 @Service()
 export class ProjectService {
+	private readonly projectRelationsCache = new Map<string, CachedProjectRelations>();
+
 	constructor(
 		private readonly sharedWorkflowRepository: SharedWorkflowRepository,
 		private readonly projectRepository: ProjectRepository,
@@ -332,10 +341,23 @@ export class ProjectService {
 	}
 
 	async getProjectRelationsForUser(user: User): Promise<ProjectRelation[]> {
-		return await this.projectRelationRepository.find({
+		const now = Date.now();
+		const cached = this.projectRelationsCache.get(user.id);
+		if (cached && cached.expiresAt > now) {
+			return cached.relations;
+		}
+
+		const relations = await this.projectRelationRepository.find({
 			where: { userId: user.id },
 			relations: ['project', 'role'],
 		});
+
+		this.projectRelationsCache.set(user.id, {
+			relations,
+			expiresAt: now + PROJECT_RELATIONS_CACHE_TTL,
+		});
+
+		return relations;
 	}
 
 	async syncProjectRelations(
@@ -400,6 +422,10 @@ export class ProjectService {
 				role: { slug: relation.role },
 			})),
 		);
+
+		for (const relation of relations) {
+			this.projectRelationsCache.delete(relation.userId);
+		}
 	}
 
 	/**
@@ -458,6 +484,10 @@ export class ProjectService {
 				})),
 			);
 			added.push(...toInsert);
+
+			for (const v of toInsert) {
+				this.projectRelationsCache.delete(v.userId);
+			}
 		}
 
 		return { project, added, conflicts };
@@ -502,6 +532,7 @@ export class ProjectService {
 		}
 
 		await this.projectRelationRepository.delete({ projectId: project.id, userId });
+		this.projectRelationsCache.delete(userId);
 	}
 
 	async changeUserRoleInProject(projectId: string, userId: string, role: AssignableProjectRole) {
@@ -529,10 +560,12 @@ export class ProjectService {
 		}
 
 		await this.projectRelationRepository.update({ projectId, userId }, { role: { slug: role } });
+		this.projectRelationsCache.delete(userId);
 	}
 
 	async pruneRelations(em: EntityManager, project: Project) {
 		await em.delete(ProjectRelation, { projectId: project.id });
+		this.projectRelationsCache.clear();
 	}
 
 	async addManyRelations(
@@ -550,6 +583,9 @@ export class ProjectService {
 				}),
 			),
 		);
+		for (const v of relations) {
+			this.projectRelationsCache.delete(v.userId);
+		}
 	}
 
 	async getProjectWithScope(
