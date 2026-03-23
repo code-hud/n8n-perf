@@ -34,7 +34,7 @@ import {
 } from '@n8n/decorators';
 import { PROJECT_OWNER_ROLE_SLUG } from '@n8n/permissions';
 // eslint-disable-next-line n8n-local-rules/misplaced-n8n-typeorm-import
-import { In, type FindOptionsRelations } from '@n8n/typeorm';
+import { In } from '@n8n/typeorm';
 import axios from 'axios';
 import express from 'express';
 import { calculateWorkflowChecksum } from 'n8n-workflow';
@@ -59,6 +59,7 @@ import { userHasScopes } from '@/permissions.ee/check-access';
 import * as ResponseHelper from '@/response-helper';
 import { NamingService } from '@/services/naming.service';
 import { ProjectService } from '@/services/project.service.ee';
+import { RoleService } from '@/services/role.service';
 import { UserManagementMailer } from '@/user-management/email';
 import * as utils from '@/utils';
 
@@ -82,6 +83,7 @@ export class WorkflowsController {
 		private readonly workflowFinderService: WorkflowFinderService,
 		private readonly executionService: ExecutionService,
 		private readonly collaborationService: CollaborationService,
+		private readonly roleService: RoleService,
 	) {}
 
 	@Post('/')
@@ -205,52 +207,6 @@ export class WorkflowsController {
 	async getWorkflow(req: WorkflowRequest.Get) {
 		const { workflowId } = req.params;
 
-		if (this.license.isSharingEnabled()) {
-			const relations: FindOptionsRelations<WorkflowEntity> = {
-				shared: {
-					project: {
-						projectRelations: true,
-					},
-				},
-			};
-
-			if (!this.globalConfig.tags.disabled) {
-				relations.tags = true;
-			}
-
-			const workflow = await this.workflowFinderService.findWorkflowForUser(
-				workflowId,
-				req.user,
-				['workflow:read'],
-				{
-					includeTags: !this.globalConfig.tags.disabled,
-					includeParentFolder: true,
-					includeActiveVersion: true,
-				},
-			);
-
-			if (!workflow) {
-				throw new NotFoundError(`Workflow with ID "${workflowId}" does not exist`);
-			}
-
-			const enterpriseWorkflowService = this.enterpriseWorkflowService;
-
-			const workflowWithMetaData = enterpriseWorkflowService.addOwnerAndSharings(workflow);
-
-			await enterpriseWorkflowService.addCredentialsToWorkflow(workflowWithMetaData, req.user);
-
-			// @ts-expect-error: This is added as part of addOwnerAndSharings but
-			// shouldn't be returned to the frontend
-			delete workflowWithMetaData.shared;
-
-			const scopes = await this.workflowService.getWorkflowScopes(req.user, workflowId);
-			const checksum = await calculateWorkflowChecksum(workflow);
-
-			return { ...workflowWithMetaData, scopes, checksum };
-		}
-
-		// sharing disabled
-
 		const workflow = await this.workflowFinderService.findWorkflowForUser(
 			workflowId,
 			req.user,
@@ -263,6 +219,9 @@ export class WorkflowsController {
 		);
 
 		if (!workflow) {
+			if (this.license.isSharingEnabled()) {
+				throw new NotFoundError(`Workflow with ID "${workflowId}" does not exist`);
+			}
 			this.logger.warn('User attempted to access a workflow without permissions', {
 				workflowId,
 				userId: req.user.id,
@@ -272,9 +231,33 @@ export class WorkflowsController {
 			);
 		}
 
-		const scopes = await this.workflowService.getWorkflowScopes(req.user, workflowId);
-		const checksum = await calculateWorkflowChecksum(workflow);
+		// Compute scopes from the already-loaded shared relations instead of
+		// making a separate getWorkflowScopes() call that re-queries the DB.
+		const projectRelations = await this.projectService.getProjectRelationsForUser(req.user);
+		const scopes = this.roleService.combineResourceScopes(
+			'workflow',
+			req.user,
+			workflow.shared ?? [],
+			projectRelations,
+		);
 
+		if (this.license.isSharingEnabled()) {
+			const workflowWithMetaData = this.enterpriseWorkflowService.addOwnerAndSharings(workflow);
+
+			await this.enterpriseWorkflowService.addCredentialsToWorkflow(workflowWithMetaData, req.user);
+
+			// @ts-expect-error: This is added as part of addOwnerAndSharings but
+			// shouldn't be returned to the frontend
+			delete workflowWithMetaData.shared;
+
+			const checksum = await calculateWorkflowChecksum(workflow);
+			return { ...workflowWithMetaData, scopes, checksum };
+		}
+
+		// @ts-expect-error: shared is used for scope computation above but
+		// shouldn't be returned to the frontend
+		delete workflow.shared;
+		const checksum = await calculateWorkflowChecksum(workflow);
 		return { ...workflow, scopes, checksum };
 	}
 
